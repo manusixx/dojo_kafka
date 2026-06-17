@@ -1,0 +1,123 @@
+# Imagen oficial de Apache Kafka, mantenida directamente por la Apache
+# Software Foundation. No usamos bitnami/kafka porque desde 2025 sus
+# imágenes versionadas requieren una suscripción de pago (Bitnami Secure
+# Images); esta es gratuita y no depende de un tercero comercial.
+services:
+  kafka:
+    image: apache/kafka:latest
+    container_name: kafka
+
+    # Ya no es estrictamente necesario para que notificador-api o
+    # notificador-worker se conecten (ahora viven dentro de la misma red
+    # de Docker), pero lo dejamos para poder seguir usando docker exec /
+    # herramientas externas contra Kafka directamente si hace falta
+    # depurar algo.
+    ports:
+      - "9092:9092"
+
+    environment:
+      # Identificador único de este nodo. Con un solo nodo, cualquier
+      # entero sirve; lo dejamos en 1 por convención.
+      KAFKA_NODE_ID: 1
+
+      # KRaft combinado: este único contenedor actúa como broker (recibe y
+      # entrega mensajes) y como controller (gestiona el metadato del
+      # clúster) al mismo tiempo. Así evitamos necesitar Zookeeper o un
+      # contenedor de controller separado.
+      KAFKA_PROCESS_ROLES: broker,controller
+
+      # Dónde escucha Kafka DENTRO del contenedor. El ":" sin host antes
+      # significa "todas las interfaces de red" — esto era lo que faltaba
+      # corregir en el Paso 1: con "localhost" aquí, Kafka solo aceptaba
+      # conexiones que llegaran por la loopback interna del contenedor.
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+
+      # Qué dirección le dice Kafka a los clientes que usen para
+      # conectarse en próximas peticiones (va en la respuesta de
+      # metadata). Cambia respecto al Paso 1: ya no anunciamos
+      # "localhost", porque ahora quienes se conectan a Kafka son otros
+      # contenedores (notificador-api y notificador-worker), no procesos
+      # en tu máquina Windows. "kafka" es el nombre de este servicio
+      # dentro de la red que Docker Compose crea automáticamente, y
+      # Docker resuelve ese nombre a la IP del contenedor para cualquiera
+      # en esa red.
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+
+      # Indica cuál de los listeners declarados arriba se usa para la
+      # comunicación interna del protocolo de controller (Raft).
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+
+      # Mapea cada nombre de listener a un protocolo de seguridad. Usamos
+      # PLAINTEXT (sin cifrado ni autenticación) porque esto es un
+      # laboratorio local, no un despliegue real.
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+
+      # En un clúster real esto listaría todos los controllers
+      # (nodo@host:puerto separados por coma). Con un solo nodo, se
+      # referencia a sí mismo.
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+
+      # Estos tres factores de replicación vienen en 3 por defecto en
+      # Kafka, pensados para clústeres de varios brokers. Con un solo
+      # nodo, un factor de 3 haría que Kafka nunca pudiera satisfacerlo y
+      # fallaría al crear sus tópicos internos — por eso los bajamos a 1.
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+
+      # Por defecto Kafka usa 50 particiones para su tópico interno de
+      # coordinación de grupos (__consumer_offsets) — pensado para
+      # clústeres grandes. Con un solo nodo y un solo consumidor, eso
+      # solo retrasa la inicialización sin ningún beneficio; bajarlo a 1
+      # acelera el arranque y reduce la ventana donde el worker puede
+      # intentar conectarse antes de que el coordinador esté listo.
+      KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS: 1
+
+      # Evita una espera artificial (3 segundos por defecto) antes de que
+      # un grupo de consumidores arranque a procesar. Irrelevante con el
+      # único consumidor que tenemos (notificador-worker), pero lo
+      # dejamos explícito.
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+
+    # Sin esto, notificador-api y notificador-worker podrían arrancar e
+    # intentar conectarse antes de que Kafka esté realmente listo para
+    # aceptar conexiones — el mismo KafkaConnectionError que ya vimos en
+    # el Paso 4. Reutiliza el mismo comando que usamos como checkpoint en
+    # el Paso 1.
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+      start_period: 10s
+
+  notificador-api:
+    build: ./notificador-api
+    container_name: notificador-api
+    ports:
+      - "8000:8000"
+    environment:
+      # Sobrescribe el valor por defecto ("localhost:9092") que definimos
+      # en producer.py — no tocamos ese código, solo la variable de
+      # entorno para este contexto.
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+
+  notificador-worker:
+    build: ./notificador-worker
+    container_name: notificador-worker
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    # Monta el volumen solo sobre data/, no sobre todo /app — así el
+    # SQLite sobrevive a un docker-compose down/up sin tapar el código
+    # de la aplicación que se copió al construir la imagen.
+    volumes:
+      - worker_data:/app/data
+
+volumes:
+  worker_data:

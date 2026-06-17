@@ -1,0 +1,7 @@
+venv/
+__pycache__/
+.git/
+.gitignore
+# La base de datos de desarrollo no debe quedar "horneada" dentro de la
+# imagen — el contenedor debe crear la suya propia al arrancar.
+*.db
